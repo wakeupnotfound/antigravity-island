@@ -1,0 +1,6 @@
+{
+  "name": "antigravity-island-notifier",
+  "version": "1.0.0",
+  "description": "将 Antigravity 的 ask_question 待确认提问与 Stop 完成/异常状态实时推送到 Android/iOS 灵动岛与流光通知卡片。",
+  "hooks": "./hooks.json"
+}

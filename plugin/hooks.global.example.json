@@ -1,0 +1,36 @@
+{
+  "antigravity-island": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /Users/juheng/Documents/AgentProjects/antigravity-island/bridge/src/hook_handler.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /Users/juheng/Documents/AgentProjects/antigravity-island/bridge/src/hook_handler.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node /Users/juheng/Documents/AgentProjects/antigravity-island/bridge/src/hook_handler.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

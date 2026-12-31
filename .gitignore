@@ -1,0 +1,37 @@
+# macOS / Editors
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# Secrets / Local runtime data
+.env
+bridge/.env
+.antigravity-island/
+*.keystore
+*.jks
+key.properties
+google-services.json
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Flutter / Dart / Android / iOS build artifacts
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/build/
+app/android/local.properties
+app/android/.gradle/
+app/android/captures/
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+app/ios/Pods/
+app/ios/.symlinks/
+app/ios/Flutter/ephemeral/
+app/ios/Flutter/flutter_export_environment.sh
+app/ios/Flutter/Generated.xcconfig
+app/ios/Runner/GeneratedPluginRegistrant.*
