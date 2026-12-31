@@ -43,8 +43,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isXiaomiHyperOS = false;
   String _deviceModel = '';
   double _pillTopOffsetDp = 0;
-  double _cutoutGapDp = 34;
-  double _cardTopMarginDp = 8;
+  double _cutoutGapDp = 0; // 0 = auto-measured from DisplayCutout.boundingRects
+  double _cardTopMarginDp = 6;
 
   IslandTokens get _tokens => IslandTokens.of(widget.isDark);
 
@@ -441,11 +441,38 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
             const SizedBox(height: 12),
-            Text(
-              '挖孔胶囊位置微调（对齐前摄）',
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: t.inkSecondary),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '挖孔位置微调（默认自动对齐前摄）',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      color: t.inkSecondary,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () {
+                    setState(() {
+                      _pillTopOffsetDp = 0;
+                      _cutoutGapDp = 0;
+                      _cardTopMarginDp = 6;
+                    });
+                    _saveCutoutSettings();
+                  },
+                  child: const Text('自动对齐', style: TextStyle(fontSize: 11.5)),
+                ),
+              ],
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 4),
             _OffsetSlider(
               label: '垂直偏移',
               value: _pillTopOffsetDp,
@@ -460,9 +487,10 @@ class _HomeScreenState extends State<HomeScreen> {
             _OffsetSlider(
               label: '挖孔间距',
               value: _cutoutGapDp,
-              min: 22,
+              min: 0,
               max: 68,
               tokens: t,
+              zeroLabel: '自动',
               onChanged: (v) {
                 setState(() => _cutoutGapDp = v);
                 _saveCutoutSettings();
@@ -811,6 +839,7 @@ class _OffsetSlider extends StatelessWidget {
     required this.max,
     required this.tokens,
     required this.onChanged,
+    this.zeroLabel,
   });
 
   final String label;
@@ -819,9 +848,13 @@ class _OffsetSlider extends StatelessWidget {
   final double max;
   final IslandTokens tokens;
   final ValueChanged<double> onChanged;
+  final String? zeroLabel;
 
   @override
   Widget build(BuildContext context) {
+    final display = (zeroLabel != null && value.round() == 0)
+        ? zeroLabel!
+        : '${value.round()}dp';
     return Row(
       children: [
         SizedBox(
@@ -842,7 +875,7 @@ class _OffsetSlider extends StatelessWidget {
         SizedBox(
           width: 42,
           child: Text(
-            '${value.round()}dp',
+            display,
             textAlign: TextAlign.right,
             style: TextStyle(
               fontSize: 11,

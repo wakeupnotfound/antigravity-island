@@ -3,12 +3,14 @@ package com.juheng.antigravity_island
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -24,19 +26,23 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.max
 
 /**
- * Cutout-aware floating overlay modeled for centered punch-hole Android phones (e.g., Redmi K80):
- * - Compact Pill: pure black capsule straddling the camera cutout (`LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`)
- *   with Antigravity mark on the left and count badge on the right, leaving the center lens gap clear.
- * - Expanded Card: Vitra silver-glass card placed cleanly BELOW the status bar / cutout so it never
- *   overlaps the clock, 5G indicator, or battery badge.
+ * Cutout-aware Dynamic Island overlay refined against real Redmi K80 / HyperOS footage:
  *
- * Also avoids drawing over MainActivity itself unless the caller explicitly forces a test preview.
+ * - Reads `DisplayCutout.boundingRects` directly to lock the black capsule dead-center onto
+ *   the physical front camera lens (compensating asymmetric left icon vs right text widths).
+ * - Compact Pill and Expanded Vitra Card are mutually exclusive (matching HyperOS Super Island):
+ *   expanding smoothly replaces the pill with a single crisp card below the status bar;
+ *   tapping outside, tapping "收起", or swiping up smoothly collapses back to the pill.
+ * - Automatically stays hidden inside MainActivity and in landscape full-screen apps.
  */
 class IslandOverlayService : Service() {
   private var windowManager: WindowManager? = null
@@ -44,6 +50,7 @@ class IslandOverlayService : Service() {
   private var cardView: View? = null
   private var currentPayload: OverlayPayload? = null
   private var isExpanded = false
+  private var isAnimating = false
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -68,7 +75,11 @@ class IslandOverlayService : Service() {
 
     val forceShow = intent?.getBooleanExtra("forceShow", false) ?: false
     if (MainActivity.isForeground && !forceShow) {
-      // Never cover our own app's in-app card & pill.
+      removeAllViews()
+      return START_NOT_STICKY
+    }
+
+    if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
       removeAllViews()
       return START_NOT_STICKY
     }
@@ -91,8 +102,17 @@ class IslandOverlayService : Service() {
     val startExpanded = intent?.getBooleanExtra("startExpanded", true) ?: true
     currentPayload = payload
     isExpanded = startExpanded
-    renderCurrent()
+    renderCurrent(animate = true)
     return START_NOT_STICKY
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+      removeAllViews()
+    } else if (currentPayload != null && !MainActivity.isForeground) {
+      renderCurrent(animate = false)
+    }
   }
 
   private fun dp(value: Float): Int = TypedValue.applyDimension(
@@ -101,60 +121,171 @@ class IslandOverlayService : Service() {
     resources.displayMetrics,
   ).toInt()
 
-  private fun statusBarHeightPx(): Int {
+  private data class CutoutGeometry(
+    val screenWidth: Int,
+    val safeTop: Int,
+    val centerX: Int,
+    val centerY: Int,
+    val cutoutWidth: Int,
+    val cutoutHeight: Int,
+  )
+
+  private fun measureCutout(): CutoutGeometry {
+    val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    val fallbackScreenW = resources.displayMetrics.widthPixels
+    val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+    val fallbackSafeTop = if (resId > 0) resources.getDimensionPixelSize(resId) else dp(38f)
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
       val metrics = wm.currentWindowMetrics
-      val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+      val screenW = metrics.bounds.width()
+      val insets = metrics.windowInsets
+      val statusInsets = insets.getInsetsIgnoringVisibility(
         WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
       )
-      if (insets.top > 0) return insets.top
+      val safeTop = if (statusInsets.top > 0) statusInsets.top else fallbackSafeTop
+
+      val cutoutRect: Rect? = insets.displayCutout?.boundingRects
+        ?.filter { it.top < safeTop * 2 && it.width() > 0 && it.height() > 0 }
+        ?.minByOrNull { abs(it.centerX() - screenW / 2) }
+
+      if (cutoutRect != null) {
+        return CutoutGeometry(
+          screenWidth = screenW,
+          safeTop = max(safeTop, cutoutRect.bottom),
+          centerX = cutoutRect.centerX(),
+          centerY = cutoutRect.centerY(),
+          cutoutWidth = cutoutRect.width(),
+          cutoutHeight = cutoutRect.height(),
+        )
+      }
+      return CutoutGeometry(
+        screenWidth = screenW,
+        safeTop = safeTop,
+        centerX = screenW / 2,
+        centerY = safeTop / 2,
+        cutoutWidth = dp(24f),
+        cutoutHeight = dp(24f),
+      )
     }
-    val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
-    return if (resId > 0) resources.getDimensionPixelSize(resId) else dp(38f)
+
+    return CutoutGeometry(
+      screenWidth = fallbackScreenW,
+      safeTop = fallbackSafeTop,
+      centerX = fallbackScreenW / 2,
+      centerY = fallbackSafeTop / 2,
+      cutoutWidth = dp(24f),
+      cutoutHeight = dp(24f),
+    )
   }
 
-  private fun renderCurrent() {
+  private fun renderCurrent(animate: Boolean) {
     val payload = currentPayload ?: return
-    removeAllViews()
     val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
     windowManager = wm
 
-    val safeTop = statusBarHeightPx()
-    val pillOffset = dp(IslandPrefs.pillTopOffsetDp(this))
-    val cutoutGap = dp(IslandPrefs.cutoutGapDp(this).coerceIn(22f, 84f))
-    val cardTop = safeTop + dp(IslandPrefs.cardTopMarginDp(this).coerceIn(2f, 40f))
+    removeAllViews()
+    isAnimating = false
 
-    // 1. Compact punch-hole pill straddling the centered front camera cutout
-    val pill = buildCutoutPill(payload, safeTop, cutoutGap)
-    val pillParams = makeParams(
-      width = WindowManager.LayoutParams.WRAP_CONTENT,
-      height = WindowManager.LayoutParams.WRAP_CONTENT,
-      yOffset = pillOffset,
-      allowCutout = true,
-    )
-    pillView = pill
-    wm.addView(pill, pillParams)
+    val geo = measureCutout()
+    val userYOffset = dp(IslandPrefs.pillTopOffsetDp(this))
+    val userGapDp = IslandPrefs.cutoutGapDp(this)
+    // Auto mode uses measured cutout width (+ tiny buffer) when <= 0; otherwise user slider.
+    val gapPx = if (userGapDp <= 0f) {
+      (geo.cutoutWidth + dp(8f)).coerceIn(dp(26f), dp(44f))
+    } else {
+      dp(userGapDp.coerceIn(22f, 68f))
+    }
+    val cardTop = geo.safeTop + dp(IslandPrefs.cardTopMarginDp(this).coerceIn(2f, 32f))
 
-    // 2. Expanded Vitra silver-glass card positioned cleanly BELOW the status bar
-    if (isExpanded) {
+    if (!isExpanded) {
+      val (pill, xOffset, yOffset) = buildCutoutPill(payload, geo, gapPx, userYOffset)
+      val params = makeParams(
+        width = WindowManager.LayoutParams.WRAP_CONTENT,
+        height = WindowManager.LayoutParams.WRAP_CONTENT,
+        xOffset = xOffset,
+        yOffset = yOffset,
+        allowCutout = true,
+        watchOutside = false,
+      )
+      pillView = pill
+      wm.addView(pill, params)
+
+      if (animate) {
+        pill.scaleX = 0.88f
+        pill.scaleY = 0.82f
+        pill.alpha = 0f
+        pill.animate()
+          .scaleX(1f)
+          .scaleY(1f)
+          .alpha(1f)
+          .setDuration(200)
+          .setInterpolator(OvershootInterpolator(0.8f))
+          .start()
+      }
+    } else {
       val card = buildExpandedCard(payload)
-      val cardParams = makeParams(
+      val params = makeParams(
         width = WindowManager.LayoutParams.MATCH_PARENT,
         height = WindowManager.LayoutParams.WRAP_CONTENT,
+        xOffset = 0,
         yOffset = cardTop,
         allowCutout = false,
+        watchOutside = true,
       )
       cardView = card
-      wm.addView(card, cardParams)
+      wm.addView(card, params)
+
+      if (animate) {
+        card.pivotY = 0f
+        card.scaleX = 0.84f
+        card.scaleY = 0.72f
+        card.translationY = -dp(18f).toFloat()
+        card.alpha = 0f
+        card.animate()
+          .scaleX(1f)
+          .scaleY(1f)
+          .translationY(0f)
+          .alpha(1f)
+          .setDuration(240)
+          .setInterpolator(OvershootInterpolator(0.65f))
+          .start()
+      }
     }
+  }
+
+  private fun transitionToExpanded(expanded: Boolean) {
+    if (isExpanded == expanded || isAnimating) return
+    isAnimating = true
+
+    val activeView = if (isExpanded) cardView else pillView
+    if (activeView == null) {
+      isExpanded = expanded
+      renderCurrent(animate = true)
+      return
+    }
+
+    activeView.animate()
+      .scaleX(if (expanded) 0.92f else 0.88f)
+      .scaleY(if (expanded) 0.88f else 0.76f)
+      .translationY(if (expanded) 0f else -dp(14f).toFloat())
+      .alpha(0f)
+      .setDuration(140)
+      .setInterpolator(DecelerateInterpolator())
+      .withEndAction {
+        isExpanded = expanded
+        renderCurrent(animate = true)
+      }
+      .start()
   }
 
   private fun makeParams(
     width: Int,
     height: Int,
+    xOffset: Int,
     yOffset: Int,
     allowCutout: Boolean,
+    watchOutside: Boolean,
   ): WindowManager.LayoutParams {
     val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -168,6 +299,9 @@ class IslandOverlayService : Service() {
     if (allowCutout) {
       flags = flags or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
     }
+    if (watchOutside) {
+      flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+    }
 
     return WindowManager.LayoutParams(
       width,
@@ -177,6 +311,7 @@ class IslandOverlayService : Service() {
       PixelFormat.TRANSLUCENT,
     ).apply {
       gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+      x = xOffset
       y = yOffset
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -187,82 +322,79 @@ class IslandOverlayService : Service() {
   }
 
   /**
-   * Builds a sleek obsidian capsule centered on the camera punch-hole:
-   * [ Antigravity icon ]  <-- camera cutout gap -->  [ 共2题 / 状态 ]
-   * Tapping toggles the expanded card cleanly underneath the status bar.
+   * Builds a sleek black capsule whose center cutout gap is MATHEMATICALLY locked
+   * to the physical front camera center (`cutout.centerX`, `cutout.centerY`),
+   * compensating asymmetric left icon vs right badge widths so `共2题` never drifts
+   * over the camera hole or crowds the 5G status icons.
    */
   private fun buildCutoutPill(
     payload: OverlayPayload,
-    safeTop: Int,
+    geo: CutoutGeometry,
     cutoutGapPx: Int,
-  ): View {
-    val pillHeight = (safeTop - dp(8f)).coerceIn(dp(26f), dp(34f))
-    val wrapper = FrameLayout(this).apply {
-      val padTop = ((safeTop - pillHeight) / 2).coerceAtLeast(dp(4f))
-      setPadding(0, padTop, 0, dp(2f))
-    }
+    userYOffsetPx: Int,
+  ): Triple<View, Int, Int> {
+    val pillHeight = (geo.cutoutHeight + dp(10f)).coerceIn(dp(26f), dp(32f))
+    val leftWingWidth = dp(28f)
 
-    val pill = LinearLayout(this).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER_VERTICAL
-      setPadding(dp(8f), 0, dp(10f), 0)
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = (pillHeight / 2f)
-        setColor(Color.parseColor("#FF050608"))
-        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#3DFFFFFF"))
-      }
-      setOnClickListener {
-        isExpanded = !isExpanded
-        renderCurrent()
-      }
-    }
-
-    // Left wing: Antigravity arch glyph + tiny status dot
-    val leftWing = FrameLayout(this)
-    leftWing.addView(
-      AntigravityArchView(this, payload.logoStyle, true),
-      FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER),
-    )
-    pill.addView(leftWing, LinearLayout.LayoutParams(dp(24f), pillHeight))
-
-    // Center transparent/black gap straddling the physical punch-hole lens
-    pill.addView(View(this), LinearLayout.LayoutParams(cutoutGapPx, pillHeight))
-
-    // Right wing: concise badge (`共2题`, `已完成`, `需处理`)
     val rightText = when {
       payload.compactTrailing.isNotEmpty() -> payload.compactTrailing
       payload.badgeText.isNotEmpty() -> payload.badgeText
       payload.kind == "completed" -> "已完成"
       payload.kind == "error" -> "异常"
       else -> "查看"
-    }
+    }.take(4)
+
     val rightLabel = TextView(this).apply {
-      text = rightText.take(4)
+      text = rightText
       setTextColor(mutedDotColor(payload.kind, true))
-      textSize = 11.5f
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
       typeface = Typeface.DEFAULT_BOLD
       maxLines = 1
       gravity = Gravity.CENTER
       ellipsize = TextUtils.TruncateAt.END
+      setPadding(dp(2f), 0, dp(8f), 0)
     }
-    pill.addView(
-      rightLabel,
-      LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.WRAP_CONTENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT,
-      ),
+    rightLabel.measure(
+      View.MeasureSpec.makeMeasureSpec(dp(64f), View.MeasureSpec.AT_MOST),
+      View.MeasureSpec.makeMeasureSpec(pillHeight, View.MeasureSpec.EXACTLY),
     )
+    val rightWingWidth = rightLabel.measuredWidth.coerceAtLeast(dp(30f))
 
-    wrapper.addView(
-      pill,
-      FrameLayout.LayoutParams(
-        FrameLayout.LayoutParams.WRAP_CONTENT,
-        pillHeight,
-        Gravity.CENTER_HORIZONTAL,
-      ),
+    val pill = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = pillHeight / 2f
+        setColor(Color.parseColor("#FF030406"))
+        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#3DFFFFFF"))
+      }
+      setOnClickListener {
+        transitionToExpanded(true)
+      }
+    }
+
+    val leftWing = FrameLayout(this).apply {
+      setPadding(dp(6f), 0, dp(2f), 0)
+    }
+    leftWing.addView(
+      AntigravityArchView(this, payload.logoStyle, true),
+      FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER),
     )
-    return wrapper
+    pill.addView(leftWing, LinearLayout.LayoutParams(leftWingWidth, pillHeight))
+
+    // Center gap aligned directly over the physical punch-hole camera
+    pill.addView(View(this), LinearLayout.LayoutParams(cutoutGapPx, pillHeight))
+    pill.addView(rightLabel, LinearLayout.LayoutParams(rightWingWidth, pillHeight))
+
+    // Offset pill center so the gap center equals geo.centerX exactly:
+    // Gap center inside pill = leftWingWidth + cutoutGapPx/2
+    // Pill center = (leftWingWidth + cutoutGapPx + rightWingWidth)/2
+    // Shift right by (rightWingWidth - leftWingWidth)/2 + (cutout.centerX - screenCenterX)
+    val xOffset = (rightWingWidth - leftWingWidth) / 2 + (geo.centerX - geo.screenWidth / 2)
+    val yOffset = (geo.centerY - pillHeight / 2).coerceAtLeast(0) + userYOffsetPx
+
+    return Triple(pill, xOffset, yOffset)
   }
 
   private fun buildExpandedCard(payload: OverlayPayload): View {
@@ -273,18 +405,19 @@ class IslandOverlayService : Service() {
     val dotColor = mutedDotColor(payload.kind, isDark)
 
     val container = FrameLayout(this).apply {
-      setPadding(dp(12f), 0, dp(12f), dp(8f))
+      // Padding prevents the 1.25dp silver rim and shadow from clipping at window edges.
+      setPadding(dp(12f), dp(6f), dp(12f), dp(12f))
     }
 
     val cardFrame = VitraGlassCardFrame(this, isDark).apply {
-      setPadding(dp(18f), dp(16f), dp(18f), dp(14f))
+      setPadding(dp(18f), dp(15f), dp(18f), dp(13f))
+      elevation = dp(10f).toFloat()
     }
 
     val cardContent = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
     }
 
-    // Header row: icon tile + title/subtitle + status pill
     val headerRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
@@ -303,7 +436,7 @@ class IslandOverlayService : Service() {
     }
     iconTile.addView(
       AntigravityArchView(this, payload.logoStyle, isDark),
-      FrameLayout.LayoutParams(dp(24f), dp(24f), Gravity.CENTER),
+      FrameLayout.LayoutParams(dp(23f), dp(23f), Gravity.CENTER),
     )
     headerRow.addView(iconTile, LinearLayout.LayoutParams(dp(34f), dp(34f)))
 
@@ -361,7 +494,6 @@ class IslandOverlayService : Service() {
     headerRow.addView(statusPill)
     cardContent.addView(headerRow)
 
-    // Fading 1px hairline divider
     val divider = View(this).apply {
       background = GradientDrawable(
         GradientDrawable.Orientation.LEFT_RIGHT,
@@ -375,12 +507,11 @@ class IslandOverlayService : Service() {
     cardContent.addView(
       divider,
       LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1f).coerceAtLeast(1)).apply {
-        topMargin = dp(12f)
-        bottomMargin = dp(12f)
+        topMargin = dp(11f)
+        bottomMargin = dp(11f)
       },
     )
 
-    // Headline + metadata
     cardContent.addView(
       TextView(this).apply {
         text = payload.headline
@@ -402,11 +533,10 @@ class IslandOverlayService : Service() {
         setTextColor(inkMuted)
         textSize = 11.5f
         typeface = Typeface.MONOSPACE
-        setPadding(0, dp(5f), 0, dp(13f))
+        setPadding(0, dp(5f), 0, dp(12f))
       },
     )
 
-    // Footer: 收起 (collapses to punch-hole pill) + 忽略 + 去回复
     val footerRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
@@ -425,8 +555,7 @@ class IslandOverlayService : Service() {
         setStroke(dp(1f).coerceAtLeast(1), borderHairline)
       }
       setOnClickListener {
-        isExpanded = false
-        renderCurrent()
+        transitionToExpanded(false)
       }
     }
     footerRow.addView(collapseBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40f)))
@@ -528,18 +657,21 @@ class IslandOverlayService : Service() {
       ),
     )
 
-    // Swipe up to collapse card into the punch-hole capsule
+    // Tap outside OR swipe up collapses back into the punch-hole capsule
     var downY = 0f
     container.setOnTouchListener { _, event ->
       when (event.actionMasked) {
+        MotionEvent.ACTION_OUTSIDE -> {
+          transitionToExpanded(false)
+          true
+        }
         MotionEvent.ACTION_DOWN -> {
           downY = event.rawY
           false
         }
         MotionEvent.ACTION_UP -> {
-          if (downY - event.rawY > dp(36f) && abs(downY - event.rawY) > dp(24f)) {
-            isExpanded = false
-            renderCurrent()
+          if (downY - event.rawY > dp(34f)) {
+            transitionToExpanded(false)
             true
           } else {
             false
@@ -661,8 +793,8 @@ class IslandOverlayService : Service() {
           0f,
           w,
           h,
-          intArrayOf(Color.parseColor("#F5B727"), Color.parseColor("#4CD37B"), Color.parseColor("#3976FF")),
-          floatArrayOf(0f, 0.46f, 1f),
+          intArrayOf(Color.parseColor("#F59E0B"), Color.parseColor("#2EC4B6"), Color.parseColor("#2F80FF")),
+          floatArrayOf(0f, 0.48f, 1f),
           Shader.TileMode.CLAMP,
         )
       }
@@ -672,7 +804,7 @@ class IslandOverlayService : Service() {
 
   private class VitraGlassCardFrame(context: Context, private val isDark: Boolean) : FrameLayout(context) {
     private val density = resources.displayMetrics.density
-    private val radius = 24f * density
+    private val radius = 26f * density
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -688,7 +820,7 @@ class IslandOverlayService : Service() {
       val inset = 1.5f * density
       val rect = RectF(inset, inset, width - inset, height - inset)
 
-      fillPaint.color = if (isDark) Color.parseColor("#DC111317") else Color.parseColor("#ECFFFFFF")
+      fillPaint.color = if (isDark) Color.parseColor("#EB111317") else Color.parseColor("#F0FFFFFF")
       canvas.drawRoundRect(rect, radius, radius, fillPaint)
 
       sheenPaint.shader = LinearGradient(

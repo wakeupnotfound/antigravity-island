@@ -36,8 +36,8 @@ object IslandPrefs {
       "colorScheme" to (p.getString("colorScheme", "system") ?: "system"),
       "logoStyle" to (p.getString("logoStyle", "fullColor") ?: "fullColor"),
       "pillTopOffsetDp" to p.getFloat("pillTopOffsetDp", 0f).toDouble(),
-      "cutoutGapDp" to p.getFloat("cutoutGapDp", 34f).toDouble(),
-      "cardTopMarginDp" to p.getFloat("cardTopMarginDp", 8f).toDouble(),
+      "cutoutGapDp" to p.getFloat("cutoutGapDp", 0f).toDouble(),
+      "cardTopMarginDp" to p.getFloat("cardTopMarginDp", 6f).toDouble(),
       "backgroundEnabled" to p.getBoolean("backgroundEnabled", true),
       "isDark" to p.getBoolean("isDark", true),
     )
@@ -49,6 +49,6 @@ object IslandPrefs {
   fun isDark(context: Context): Boolean = prefs(context).getBoolean("isDark", true)
   fun backgroundEnabled(context: Context): Boolean = prefs(context).getBoolean("backgroundEnabled", true)
   fun pillTopOffsetDp(context: Context): Float = prefs(context).getFloat("pillTopOffsetDp", 0f)
-  fun cutoutGapDp(context: Context): Float = prefs(context).getFloat("cutoutGapDp", 34f)
-  fun cardTopMarginDp(context: Context): Float = prefs(context).getFloat("cardTopMarginDp", 8f)
+  fun cutoutGapDp(context: Context): Float = prefs(context).getFloat("cutoutGapDp", 0f)
+  fun cardTopMarginDp(context: Context): Float = prefs(context).getFloat("cardTopMarginDp", 6f)
 }
