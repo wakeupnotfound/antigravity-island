@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'models/appearance_settings.dart';
 import 'screens/home_screen.dart';
 import 'services/bridge_client.dart';
+import 'services/native_island.dart';
 import 'theme/island_theme.dart';
 
 void main() {
@@ -30,6 +31,35 @@ class _AntigravityIslandAppState extends State<AntigravityIslandApp>
     WidgetsBinding.instance.addObserver(this);
     _platformBrightness = WidgetsBinding.instance.platformDispatcher.platformBrightness;
     _controller = BridgeController();
+    NativeIslandBridge.ensureCallbackHandler();
+    NativeIslandBridge.onOverlayDismissed = (eventId) {
+      _controller.dismissActive(eventId: eventId.isEmpty ? null : eventId);
+    };
+    _hydrateState();
+  }
+
+  Future<void> _hydrateState() async {
+    final saved = await _controller.hydrateSavedSettings();
+    if (!mounted || saved.isEmpty) {
+      _syncNativeAppearance();
+      return;
+    }
+    final schemeName = saved['colorScheme']?.toString();
+    final logoName = saved['logoStyle']?.toString();
+    setState(() {
+      if (schemeName != null) {
+        _colorScheme = IslandColorScheme.values.firstWhere(
+          (v) => v.name == schemeName,
+          orElse: () => _colorScheme,
+        );
+      }
+      if (logoName != null) {
+        _logoStyle = AntigravityLogoStyle.values.firstWhere(
+          (v) => v.name == logoName,
+          orElse: () => _logoStyle,
+        );
+      }
+    });
     _syncNativeAppearance();
   }
 
@@ -59,11 +89,13 @@ class _AntigravityIslandAppState extends State<AntigravityIslandApp>
 
   void _setColorScheme(IslandColorScheme scheme) {
     setState(() => _colorScheme = scheme);
+    NativeIslandBridge.saveSettings({'colorScheme': scheme.name});
     _syncNativeAppearance();
   }
 
   void _setLogoStyle(AntigravityLogoStyle style) {
     setState(() => _logoStyle = style);
+    NativeIslandBridge.saveSettings({'logoStyle': style.name});
     _syncNativeAppearance();
   }
 

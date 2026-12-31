@@ -141,4 +141,16 @@ void main() {
     expect(controller.activeEvent?.kind, IslandEventKind.error);
     expect(controller.activeEvent?.ctaLabel, '查看原因');
   });
+
+  test('BridgeController splits pairing URL containing embedded token', () {
+    final controller = BridgeController();
+    addTearDown(controller.dispose);
+
+    final (url, token) = controller.parsePairingInput(
+      'ws://192.168.31.250:19527/ws?token=abc123',
+      '',
+    );
+    expect(url, 'ws://192.168.31.250:19527/ws');
+    expect(token, 'abc123');
+  });
 }

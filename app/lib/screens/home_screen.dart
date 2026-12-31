@@ -40,6 +40,11 @@ class _HomeScreenState extends State<HomeScreen> {
   late final TextEditingController _tokenController;
   bool _islandExpanded = false;
   bool _obscureToken = true;
+  bool _isXiaomiHyperOS = false;
+  String _deviceModel = '';
+  double _pillTopOffsetDp = 0;
+  double _cutoutGapDp = 34;
+  double _cardTopMarginDp = 8;
 
   IslandTokens get _tokens => IslandTokens.of(widget.isDark);
 
@@ -48,10 +53,57 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     _urlController = TextEditingController(text: widget.controller.wsUrl);
     _tokenController = TextEditingController(text: widget.controller.token);
+    widget.controller.addListener(_syncControllersFromBridge);
+    NativeIslandBridge.onReplyDeepLink = _handleReplyDeepLink;
+    _loadDeviceInfo();
+  }
+
+  void _syncControllersFromBridge() {
+    if (_urlController.text.isEmpty && widget.controller.wsUrl.isNotEmpty) {
+      _urlController.text = widget.controller.wsUrl;
+    }
+    if (_tokenController.text.isEmpty && widget.controller.token.isNotEmpty) {
+      _tokenController.text = widget.controller.token;
+    }
+  }
+
+  Future<void> _loadDeviceInfo() async {
+    final caps = await NativeIslandBridge.getCapabilities();
+    final saved = await NativeIslandBridge.loadSettings();
+    if (!mounted) return;
+    setState(() {
+      _isXiaomiHyperOS = caps['isXiaomiHyperOS'] == true;
+      _deviceModel = caps['model']?.toString() ?? '';
+      if (saved['pillTopOffsetDp'] is num) {
+        _pillTopOffsetDp = (saved['pillTopOffsetDp'] as num).toDouble();
+      }
+      if (saved['cutoutGapDp'] is num) {
+        _cutoutGapDp = (saved['cutoutGapDp'] as num).toDouble();
+      }
+      if (saved['cardTopMarginDp'] is num) {
+        _cardTopMarginDp = (saved['cardTopMarginDp'] as num).toDouble();
+      }
+      final savedUrl = saved['wsUrl']?.toString() ?? '';
+      final savedToken = saved['token']?.toString() ?? '';
+      if (savedUrl.isNotEmpty) _urlController.text = savedUrl;
+      if (savedToken.isNotEmpty) _tokenController.text = savedToken;
+    });
+  }
+
+  void _handleReplyDeepLink(String eventId, String conversationId) {
+    if (!mounted) return;
+    final target = widget.controller.findEventById(eventId);
+    if (target != null) {
+      _openReplySheet(target);
+    }
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_syncControllersFromBridge);
+    if (NativeIslandBridge.onReplyDeepLink == _handleReplyDeepLink) {
+      NativeIslandBridge.onReplyDeepLink = null;
+    }
     _urlController.dispose();
     _tokenController.dispose();
     super.dispose();
@@ -291,32 +343,148 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _saveCutoutSettings() async {
+    await NativeIslandBridge.saveSettings({
+      'pillTopOffsetDp': _pillTopOffsetDp,
+      'cutoutGapDp': _cutoutGapDp,
+      'cardTopMarginDp': _cardTopMarginDp,
+    });
+  }
+
+  Future<void> _previewOverlayOnHome({required bool expanded}) async {
+    final event = widget.controller.activeEvent ?? IslandEvent.preset('ask2');
+    await _saveCutoutSettings();
+    final ok = await NativeIslandBridge.previewOnHome(
+      event,
+      isDark: widget.isDark,
+      logoStyle: widget.logoStyle.name,
+      startExpanded: expanded,
+    );
+    if (!mounted || ok) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('请先授予「显示在其他应用上层」悬浮窗权限'),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
   Widget _buildNativePermissionCard() {
     final t = _tokens;
+    final deviceLabel = _deviceModel.isNotEmpty ? '（检测到 $_deviceModel）' : '';
     return _PanelCard(
       tokens: t,
-      title: '系统权限',
-      subtitle: 'Android 悬浮窗授权后可 1:1 渲染银光玻璃通知卡片',
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
+      title: '系统权限与挖孔悬浮窗$deviceLabel',
+      subtitle: '悬浮窗仅在你离开本 App 后弹出，不会再遮挡当前界面',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          OutlinedButton(
-            onPressed: NativeIslandBridge.requestNotificationPermission,
-            style: OutlinedButton.styleFrom(
-              foregroundColor: t.inkPrimary,
-              side: BorderSide(color: t.panelBorder),
-            ),
-            child: const Text('开启通知权限'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton(
+                onPressed: NativeIslandBridge.requestNotificationPermission,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: t.inkPrimary,
+                  side: BorderSide(color: t.panelBorder),
+                ),
+                child: const Text('开启通知权限'),
+              ),
+              OutlinedButton(
+                onPressed: NativeIslandBridge.requestOverlayPermission,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: t.inkPrimary,
+                  side: BorderSide(color: t.panelBorder),
+                ),
+                child: const Text('悬浮窗授权'),
+              ),
+              if (_isXiaomiHyperOS || NativeIslandBridge.isAndroid)
+                OutlinedButton(
+                  onPressed: NativeIslandBridge.openHyperOsPermissions,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: t.inkPrimary,
+                    side: BorderSide(color: t.panelBorder),
+                  ),
+                  child: const Text('小米/红米 HyperOS 权限'),
+                ),
+            ],
           ),
-          OutlinedButton(
-            onPressed: NativeIslandBridge.requestOverlayPermission,
-            style: OutlinedButton.styleFrom(
-              foregroundColor: t.inkPrimary,
-              side: BorderSide(color: t.panelBorder),
+          if (NativeIslandBridge.isAndroid) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton(
+                  onPressed: () => _previewOverlayOnHome(expanded: false),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: t.primaryCtaBg,
+                    foregroundColor: t.primaryCtaInk,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                  child: const Text('桌面预览胶囊（黑岛）'),
+                ),
+                OutlinedButton(
+                  onPressed: () => _previewOverlayOnHome(expanded: true),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: t.inkPrimary,
+                    side: BorderSide(color: t.panelBorder),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                  child: const Text('桌面预览卡片'),
+                ),
+              ],
             ),
-            child: const Text('Android 悬浮窗授权'),
-          ),
+            const SizedBox(height: 12),
+            Text(
+              '挖孔胶囊位置微调（对齐前摄）',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: t.inkSecondary),
+            ),
+            const SizedBox(height: 6),
+            _OffsetSlider(
+              label: '垂直偏移',
+              value: _pillTopOffsetDp,
+              min: -12,
+              max: 24,
+              tokens: t,
+              onChanged: (v) {
+                setState(() => _pillTopOffsetDp = v);
+                _saveCutoutSettings();
+              },
+            ),
+            _OffsetSlider(
+              label: '挖孔间距',
+              value: _cutoutGapDp,
+              min: 22,
+              max: 68,
+              tokens: t,
+              onChanged: (v) {
+                setState(() => _cutoutGapDp = v);
+                _saveCutoutSettings();
+              },
+            ),
+            _OffsetSlider(
+              label: '卡片间距',
+              value: _cardTopMarginDp,
+              min: 2,
+              max: 28,
+              tokens: t,
+              onChanged: (v) {
+                setState(() => _cardTopMarginDp = v);
+                _saveCutoutSettings();
+              },
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '说明：HyperOS 原生超级岛仅对系统及白名单应用开放；本 App 使用挖孔胶囊悬浮窗还原同款位置。请在「HyperOS 权限」内同时打开「后台弹出界面」「自启动」与省电「无限制」。',
+              style: TextStyle(fontSize: 11, color: t.inkMuted, height: 1.4),
+            ),
+          ],
         ],
       ),
     );
@@ -381,8 +549,8 @@ class _HomeScreenState extends State<HomeScreen> {
               fontFamilyFallback: IslandTheme.monoFontFallback,
             ),
             decoration: const InputDecoration(
-              labelText: 'WebSocket URL',
-              hintText: 'ws://192.168.1.x:19527/ws',
+              labelText: 'WebSocket URL（支持粘贴带 ?token= 的完整配对链接）',
+              hintText: 'ws://192.168.31.250:19527/ws',
             ),
           ),
           const SizedBox(height: 10),
@@ -413,10 +581,15 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               Expanded(
                 child: FilledButton(
-                  onPressed: () => widget.controller.connect(
-                    wsUrl: _urlController.text,
-                    token: _tokenController.text,
-                  ),
+                  onPressed: () {
+                    final (cleanUrl, cleanToken) = widget.controller.parsePairingInput(
+                      _urlController.text,
+                      _tokenController.text,
+                    );
+                    _urlController.text = cleanUrl;
+                    _tokenController.text = cleanToken;
+                    widget.controller.connect(wsUrl: cleanUrl, token: cleanToken);
+                  },
                   style: FilledButton.styleFrom(
                     backgroundColor: t.primaryCtaBg,
                     foregroundColor: t.primaryCtaInk,
@@ -626,6 +799,59 @@ class _PanelCard extends StatelessWidget {
           child,
         ],
       ),
+    );
+  }
+}
+
+class _OffsetSlider extends StatelessWidget {
+  const _OffsetSlider({
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.tokens,
+    required this.onChanged,
+  });
+
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final IslandTokens tokens;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 56,
+          child: Text(
+            label,
+            style: TextStyle(fontSize: 11.5, color: tokens.inkMuted),
+          ),
+        ),
+        Expanded(
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            onChanged: onChanged,
+          ),
+        ),
+        SizedBox(
+          width: 42,
+          child: Text(
+            '${value.round()}dp',
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: 11,
+              color: tokens.inkMuted,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

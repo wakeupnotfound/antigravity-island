@@ -22,33 +22,54 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 
 /**
- * Renders the restrained Vitra silver-glass notification card + Sync Status Toast structure
- * (icon tile + title + muted status dot pill, fading 1px divider, context row, quiet dismiss
- * + solid cream/obsidian CTA with circular arrow chip) directly above other Android apps.
+ * Cutout-aware floating overlay modeled for centered punch-hole Android phones (e.g., Redmi K80):
+ * - Compact Pill: pure black capsule straddling the camera cutout (`LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`)
+ *   with Antigravity mark on the left and count badge on the right, leaving the center lens gap clear.
+ * - Expanded Card: Vitra silver-glass card placed cleanly BELOW the status bar / cutout so it never
+ *   overlaps the clock, 5G indicator, or battery badge.
  *
- * Syncs light/dark appearance from Flutter via the `isDark` payload flag.
+ * Also avoids drawing over MainActivity itself unless the caller explicitly forces a test preview.
  */
 class IslandOverlayService : Service() {
   private var windowManager: WindowManager? = null
-  private var overlayRoot: View? = null
+  private var pillView: View? = null
+  private var cardView: View? = null
+  private var currentPayload: OverlayPayload? = null
+  private var isExpanded = false
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (intent?.action == ACTION_DISMISS) {
-      removeOverlay()
-      stopSelf()
-      return START_NOT_STICKY
+    when (intent?.action) {
+      ACTION_DISMISS -> {
+        removeAllViews()
+        currentPayload = null
+        stopSelf()
+        return START_NOT_STICKY
+      }
+      ACTION_HIDE_TEMP -> {
+        removeAllViews()
+        return START_NOT_STICKY
+      }
     }
 
     if (!Settings.canDrawOverlays(this)) {
       stopSelf()
+      return START_NOT_STICKY
+    }
+
+    val forceShow = intent?.getBooleanExtra("forceShow", false) ?: false
+    if (MainActivity.isForeground && !forceShow) {
+      // Never cover our own app's in-app card & pill.
+      removeAllViews()
       return START_NOT_STICKY
     }
 
@@ -63,11 +84,14 @@ class IslandOverlayService : Service() {
       compactTrailing = intent?.getStringExtra("compactTrailing") ?: "",
       questionCount = intent?.getIntExtra("questionCount", 0) ?: 0,
       conversationId = intent?.getStringExtra("conversationId") ?: "",
-      isDark = intent?.getBooleanExtra("isDark", true) ?: true,
-      logoStyle = intent?.getStringExtra("logoStyle") ?: "fullColor",
+      isDark = intent?.getBooleanExtra("isDark", IslandPrefs.isDark(this)) ?: true,
+      logoStyle = intent?.getStringExtra("logoStyle") ?: IslandPrefs.logoStyle(this),
     )
 
-    showOverlay(payload)
+    val startExpanded = intent?.getBooleanExtra("startExpanded", true) ?: true
+    currentPayload = payload
+    isExpanded = startExpanded
+    renderCurrent()
     return START_NOT_STICKY
   }
 
@@ -77,75 +101,190 @@ class IslandOverlayService : Service() {
     resources.displayMetrics,
   ).toInt()
 
-  private fun showOverlay(payload: OverlayPayload) {
-    removeOverlay()
+  private fun statusBarHeightPx(): Int {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+      val metrics = wm.currentWindowMetrics
+      val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+        WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
+      )
+      if (insets.top > 0) return insets.top
+    }
+    val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+    return if (resId > 0) resources.getDimensionPixelSize(resId) else dp(38f)
+  }
+
+  private fun renderCurrent() {
+    val payload = currentPayload ?: return
+    removeAllViews()
     val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
     windowManager = wm
 
+    val safeTop = statusBarHeightPx()
+    val pillOffset = dp(IslandPrefs.pillTopOffsetDp(this))
+    val cutoutGap = dp(IslandPrefs.cutoutGapDp(this).coerceIn(22f, 84f))
+    val cardTop = safeTop + dp(IslandPrefs.cardTopMarginDp(this).coerceIn(2f, 40f))
+
+    // 1. Compact punch-hole pill straddling the centered front camera cutout
+    val pill = buildCutoutPill(payload, safeTop, cutoutGap)
+    val pillParams = makeParams(
+      width = WindowManager.LayoutParams.WRAP_CONTENT,
+      height = WindowManager.LayoutParams.WRAP_CONTENT,
+      yOffset = pillOffset,
+      allowCutout = true,
+    )
+    pillView = pill
+    wm.addView(pill, pillParams)
+
+    // 2. Expanded Vitra silver-glass card positioned cleanly BELOW the status bar
+    if (isExpanded) {
+      val card = buildExpandedCard(payload)
+      val cardParams = makeParams(
+        width = WindowManager.LayoutParams.MATCH_PARENT,
+        height = WindowManager.LayoutParams.WRAP_CONTENT,
+        yOffset = cardTop,
+        allowCutout = false,
+      )
+      cardView = card
+      wm.addView(card, cardParams)
+    }
+  }
+
+  private fun makeParams(
+    width: Int,
+    height: Int,
+    yOffset: Int,
+    allowCutout: Boolean,
+  ): WindowManager.LayoutParams {
+    val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+    } else {
+      @Suppress("DEPRECATION")
+      WindowManager.LayoutParams.TYPE_PHONE
+    }
+    var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+      WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+    if (allowCutout) {
+      flags = flags or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+    }
+
+    return WindowManager.LayoutParams(
+      width,
+      height,
+      type,
+      flags,
+      PixelFormat.TRANSLUCENT,
+    ).apply {
+      gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+      y = yOffset
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    }
+  }
+
+  /**
+   * Builds a sleek obsidian capsule centered on the camera punch-hole:
+   * [ Antigravity icon ]  <-- camera cutout gap -->  [ 共2题 / 状态 ]
+   * Tapping toggles the expanded card cleanly underneath the status bar.
+   */
+  private fun buildCutoutPill(
+    payload: OverlayPayload,
+    safeTop: Int,
+    cutoutGapPx: Int,
+  ): View {
+    val pillHeight = (safeTop - dp(8f)).coerceIn(dp(26f), dp(34f))
+    val wrapper = FrameLayout(this).apply {
+      val padTop = ((safeTop - pillHeight) / 2).coerceAtLeast(dp(4f))
+      setPadding(0, padTop, 0, dp(2f))
+    }
+
+    val pill = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(dp(8f), 0, dp(10f), 0)
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = (pillHeight / 2f)
+        setColor(Color.parseColor("#FF050608"))
+        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#3DFFFFFF"))
+      }
+      setOnClickListener {
+        isExpanded = !isExpanded
+        renderCurrent()
+      }
+    }
+
+    // Left wing: Antigravity arch glyph + tiny status dot
+    val leftWing = FrameLayout(this)
+    leftWing.addView(
+      AntigravityArchView(this, payload.logoStyle, true),
+      FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER),
+    )
+    pill.addView(leftWing, LinearLayout.LayoutParams(dp(24f), pillHeight))
+
+    // Center transparent/black gap straddling the physical punch-hole lens
+    pill.addView(View(this), LinearLayout.LayoutParams(cutoutGapPx, pillHeight))
+
+    // Right wing: concise badge (`共2题`, `已完成`, `需处理`)
+    val rightText = when {
+      payload.compactTrailing.isNotEmpty() -> payload.compactTrailing
+      payload.badgeText.isNotEmpty() -> payload.badgeText
+      payload.kind == "completed" -> "已完成"
+      payload.kind == "error" -> "异常"
+      else -> "查看"
+    }
+    val rightLabel = TextView(this).apply {
+      text = rightText.take(4)
+      setTextColor(mutedDotColor(payload.kind, true))
+      textSize = 11.5f
+      typeface = Typeface.DEFAULT_BOLD
+      maxLines = 1
+      gravity = Gravity.CENTER
+      ellipsize = TextUtils.TruncateAt.END
+    }
+    pill.addView(
+      rightLabel,
+      LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ),
+    )
+
+    wrapper.addView(
+      pill,
+      FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        pillHeight,
+        Gravity.CENTER_HORIZONTAL,
+      ),
+    )
+    return wrapper
+  }
+
+  private fun buildExpandedCard(payload: OverlayPayload): View {
     val isDark = payload.isDark
     val inkPrimary = if (isDark) Color.parseColor("#F6F5F2") else Color.parseColor("#0E1014")
     val inkMuted = if (isDark) Color.parseColor("#A0A0A4") else Color.parseColor("#6B7280")
     val borderHairline = if (isDark) Color.parseColor("#2EFFFFFF") else Color.parseColor("#1F0D0D0D")
     val dotColor = mutedDotColor(payload.kind, isDark)
 
-    val container = LinearLayout(this).apply {
-      orientation = LinearLayout.VERTICAL
-      gravity = Gravity.CENTER_HORIZONTAL
-      setPadding(dp(14f), dp(12f), dp(14f), dp(8f))
+    val container = FrameLayout(this).apply {
+      setPadding(dp(12f), 0, dp(12f), dp(8f))
     }
 
-    // 1. Compact obsidian Dynamic Island pill with pure silver micro-rim
-    val pill = LinearLayout(this).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER_VERTICAL
-      setPadding(dp(10f), dp(6f), dp(13f), dp(6f))
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(20f).toFloat()
-        setColor(Color.parseColor("#07080A"))
-        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#38FFFFFF"))
-      }
-    }
-
-    val pillDot = View(this).apply {
-      background = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        setColor(dotColor)
-      }
-    }
-    pill.addView(pillDot, LinearLayout.LayoutParams(dp(7f), dp(7f)))
-
-    val pillLeading = TextView(this).apply {
-      text = payload.compactLeading
-      setTextColor(Color.parseColor("#F6F5F2"))
-      textSize = 12f
-      maxLines = 1
-      ellipsize = TextUtils.TruncateAt.END
-      setPadding(dp(8f), 0, dp(10f), 0)
-    }
-    pill.addView(pillLeading)
-
-    if (payload.compactTrailing.isNotEmpty()) {
-      val pillTrailing = TextView(this).apply {
-        text = payload.compactTrailing
-        setTextColor(Color.WHITE)
-        textSize = 12.5f
-        typeface = Typeface.DEFAULT_BOLD
-      }
-      pill.addView(pillTrailing)
-    }
-    container.addView(pill)
-
-    // 2. Vitra silver-glass notification card
     val cardFrame = VitraGlassCardFrame(this, isDark).apply {
-      setPadding(dp(18f), dp(16f), dp(18f), dp(12f))
+      setPadding(dp(18f), dp(16f), dp(18f), dp(14f))
     }
 
     val cardContent = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
     }
 
-    // Header row: icon tile + title/subtitle + right status dot pill
+    // Header row: icon tile + title/subtitle + status pill
     val headerRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
@@ -156,7 +295,10 @@ class IslandOverlayService : Service() {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(9f).toFloat()
         setColor(if (isDark) Color.parseColor("#060709") else Color.WHITE)
-        setStroke(dp(1f).coerceAtLeast(1), if (isDark) Color.parseColor("#2BFFFFFF") else Color.parseColor("#14000000"))
+        setStroke(
+          dp(1f).coerceAtLeast(1),
+          if (isDark) Color.parseColor("#2BFFFFFF") else Color.parseColor("#14000000"),
+        )
       }
     }
     iconTile.addView(
@@ -233,12 +375,12 @@ class IslandOverlayService : Service() {
     cardContent.addView(
       divider,
       LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1f).coerceAtLeast(1)).apply {
-        topMargin = dp(13f)
-        bottomMargin = dp(13f)
+        topMargin = dp(12f)
+        bottomMargin = dp(12f)
       },
     )
 
-    // Headline + project metadata row
+    // Headline + metadata
     cardContent.addView(
       TextView(this).apply {
         text = payload.headline
@@ -249,7 +391,6 @@ class IslandOverlayService : Service() {
         ellipsize = TextUtils.TruncateAt.END
       },
     )
-
     val metaText = if (payload.kind == "pending" && payload.questionCount > 0) {
       "${payload.project} · 共 ${payload.questionCount} 题"
     } else {
@@ -261,22 +402,22 @@ class IslandOverlayService : Service() {
         setTextColor(inkMuted)
         textSize = 11.5f
         typeface = Typeface.MONOSPACE
-        setPadding(0, dp(6f), 0, dp(14f))
+        setPadding(0, dp(5f), 0, dp(13f))
       },
     )
 
-    // Footer: secondary Dismiss pill + Vitra solid primary CTA with circular arrow chip
+    // Footer: 收起 (collapses to punch-hole pill) + 忽略 + 去回复
     val footerRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
     }
 
-    val dismissBtn = TextView(this).apply {
-      text = "忽略"
+    val collapseBtn = TextView(this).apply {
+      text = "收起"
       setTextColor(if (isDark) Color.parseColor("#F0EFEA") else Color.parseColor("#181A1F"))
-      textSize = 13f
+      textSize = 12.5f
       gravity = Gravity.CENTER
-      setPadding(dp(18f), 0, dp(18f), 0)
+      setPadding(dp(14f), 0, dp(14f), 0)
       background = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(999f).toFloat()
@@ -284,16 +425,43 @@ class IslandOverlayService : Service() {
         setStroke(dp(1f).coerceAtLeast(1), borderHairline)
       }
       setOnClickListener {
-        removeOverlay()
+        isExpanded = false
+        renderCurrent()
+      }
+    }
+    footerRow.addView(collapseBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40f)))
+
+    val dismissBtn = TextView(this).apply {
+      text = "忽略"
+      setTextColor(if (isDark) Color.parseColor("#D0CFCB") else Color.parseColor("#4B5563"))
+      textSize = 12.5f
+      gravity = Gravity.CENTER
+      setPadding(dp(14f), 0, dp(14f), 0)
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(999f).toFloat()
+        setColor(if (isDark) Color.parseColor("#55090A0D") else Color.parseColor("#66FFFFFF"))
+        setStroke(dp(1f).coerceAtLeast(1), borderHairline)
+      }
+      setOnClickListener {
+        IslandNotificationHelper.cancel(this@IslandOverlayService)
+        IslandBridgePlugin.notifyDismissed(payload.id)
+        removeAllViews()
+        currentPayload = null
         stopSelf()
       }
     }
-    footerRow.addView(dismissBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(42f)))
+    footerRow.addView(
+      dismissBtn,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40f)).apply {
+        leftMargin = dp(6f)
+      },
+    )
 
     val ctaContainer = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
-      setPadding(dp(18f), 0, dp(5f), 0)
+      setPadding(dp(14f), 0, dp(5f), 0)
       background = GradientDrawable(
         GradientDrawable.Orientation.TOP_BOTTOM,
         if (isDark) {
@@ -317,7 +485,7 @@ class IslandOverlayService : Service() {
           flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         startActivity(launch)
-        removeOverlay()
+        removeAllViews()
         stopSelf()
       }
     }
@@ -325,7 +493,7 @@ class IslandOverlayService : Service() {
       TextView(this).apply {
         text = payload.ctaLabel
         setTextColor(if (isDark) Color.parseColor("#0D0D0D") else Color.parseColor("#F6F5F2"))
-        textSize = 13.5f
+        textSize = 13f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
       },
@@ -335,7 +503,7 @@ class IslandOverlayService : Service() {
       TextView(this).apply {
         text = "→"
         setTextColor(if (isDark) Color.parseColor("#F6F5F2") else Color.parseColor("#0E1014"))
-        textSize = 14f
+        textSize = 13.5f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         background = GradientDrawable().apply {
@@ -343,28 +511,24 @@ class IslandOverlayService : Service() {
           setColor(if (isDark) Color.parseColor("#0D0D0D") else Color.parseColor("#F6F5F2"))
         }
       },
-      LinearLayout.LayoutParams(dp(32f), dp(32f)),
+      LinearLayout.LayoutParams(dp(30f), dp(30f)),
     )
-
     footerRow.addView(
       ctaContainer,
-      LinearLayout.LayoutParams(0, dp(42f), 1f).apply {
-        leftMargin = dp(8f)
-      },
+      LinearLayout.LayoutParams(0, dp(40f), 1f).apply { leftMargin = dp(8f) },
     )
-    cardContent.addView(footerRow)
 
+    cardContent.addView(footerRow)
     cardFrame.addView(cardContent)
     container.addView(
       cardFrame,
-      LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.MATCH_PARENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT,
-      ).apply {
-        topMargin = dp(10f)
-      },
+      FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+      ),
     )
 
+    // Swipe up to collapse card into the punch-hole capsule
     var downY = 0f
     container.setOnTouchListener { _, event ->
       when (event.actionMasked) {
@@ -373,9 +537,9 @@ class IslandOverlayService : Service() {
           false
         }
         MotionEvent.ACTION_UP -> {
-          if (downY - event.rawY > dp(42f)) {
-            removeOverlay()
-            stopSelf()
+          if (downY - event.rawY > dp(36f) && abs(downY - event.rawY) > dp(24f)) {
+            isExpanded = false
+            renderCurrent()
             true
           } else {
             false
@@ -385,41 +549,28 @@ class IslandOverlayService : Service() {
       }
     }
 
-    val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-    } else {
-      @Suppress("DEPRECATION")
-      WindowManager.LayoutParams.TYPE_PHONE
-    }
-
-    val layoutParams = WindowManager.LayoutParams(
-      WindowManager.LayoutParams.MATCH_PARENT,
-      WindowManager.LayoutParams.WRAP_CONTENT,
-      type,
-      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
-      PixelFormat.TRANSLUCENT,
-    ).apply {
-      gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-    }
-
-    overlayRoot = container
-    wm.addView(container, layoutParams)
+    return container
   }
 
-  private fun removeOverlay() {
-    overlayRoot?.let { view ->
+  private fun removeAllViews() {
+    pillView?.let {
       try {
-        windowManager?.removeView(view)
+        windowManager?.removeView(it)
       } catch (_: Throwable) {
       }
     }
-    overlayRoot = null
+    cardView?.let {
+      try {
+        windowManager?.removeView(it)
+      } catch (_: Throwable) {
+      }
+    }
+    pillView = null
+    cardView = null
   }
 
   override fun onDestroy() {
-    removeOverlay()
+    removeAllViews()
     super.onDestroy()
   }
 
@@ -519,10 +670,6 @@ class IslandOverlayService : Service() {
     }
   }
 
-  /**
-   * Paints Vitra's smoked/clear glass fill + crisp pure-silver 1px specular perimeter bevel
-   * (zero rainbow or neon outer glow).
-   */
   private class VitraGlassCardFrame(context: Context, private val isDark: Boolean) : FrameLayout(context) {
     private val density = resources.displayMetrics.density
     private val radius = 24f * density
@@ -541,7 +688,7 @@ class IslandOverlayService : Service() {
       val inset = 1.5f * density
       val rect = RectF(inset, inset, width - inset, height - inset)
 
-      fillPaint.color = if (isDark) Color.parseColor("#CC111317") else Color.parseColor("#E3FFFFFF")
+      fillPaint.color = if (isDark) Color.parseColor("#DC111317") else Color.parseColor("#ECFFFFFF")
       canvas.drawRoundRect(rect, radius, radius, fillPaint)
 
       sheenPaint.shader = LinearGradient(
@@ -601,8 +748,14 @@ class IslandOverlayService : Service() {
   companion object {
     const val ACTION_SHOW = "com.juheng.antigravity_island.SHOW_OVERLAY"
     const val ACTION_DISMISS = "com.juheng.antigravity_island.DISMISS_OVERLAY"
+    const val ACTION_HIDE_TEMP = "com.juheng.antigravity_island.HIDE_OVERLAY_TEMP"
 
-    fun show(context: Context, payload: Map<String, Any?>) {
+    fun show(
+      context: Context,
+      payload: Map<String, Any?>,
+      forceShow: Boolean = false,
+      startExpanded: Boolean = true,
+    ) {
       val intent = Intent(context, IslandOverlayService::class.java).apply {
         action = ACTION_SHOW
         putExtra("id", payload["id"]?.toString() ?: "")
@@ -615,20 +768,29 @@ class IslandOverlayService : Service() {
         putExtra("compactTrailing", payload["compactTrailing"]?.toString() ?: "")
         putExtra("questionCount", (payload["questionCount"] as? Number)?.toInt() ?: 0)
         putExtra("conversationId", payload["conversationId"]?.toString() ?: "")
-        putExtra("isDark", payload["isDark"] as? Boolean ?: true)
-        putExtra("logoStyle", payload["logoStyle"]?.toString() ?: "fullColor")
+        putExtra("isDark", payload["isDark"] as? Boolean ?: IslandPrefs.isDark(context))
+        putExtra("logoStyle", payload["logoStyle"]?.toString() ?: IslandPrefs.logoStyle(context))
+        putExtra("forceShow", forceShow)
+        putExtra("startExpanded", startExpanded)
       }
-      try {
-        context.startService(intent)
-      } catch (_: IllegalStateException) {
-        // Android 8+ may block background service starts; notification fallback still fires.
-      }
+      safeStart(context, intent)
+    }
+
+    fun hideTemporarily(context: Context) {
+      safeStart(
+        context,
+        Intent(context, IslandOverlayService::class.java).apply { action = ACTION_HIDE_TEMP },
+      )
     }
 
     fun dismiss(context: Context) {
-      val intent = Intent(context, IslandOverlayService::class.java).apply {
-        action = ACTION_DISMISS
-      }
+      safeStart(
+        context,
+        Intent(context, IslandOverlayService::class.java).apply { action = ACTION_DISMISS },
+      )
+    }
+
+    private fun safeStart(context: Context, intent: Intent) {
       try {
         context.startService(intent)
       } catch (_: IllegalStateException) {

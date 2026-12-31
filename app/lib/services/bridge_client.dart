@@ -16,11 +16,9 @@ enum BridgeConnectionStatus {
 }
 
 /// Manages real-time LAN / Tailscale WebSocket sync with the Antigravity Island Bridge,
-/// with automatic local demo mode so the Chrome preview works immediately without a backend.
+/// persists connection config on Android, and keeps a native foreground listener active.
 class BridgeController extends ChangeNotifier {
   BridgeController() {
-    // Initialize with the screenshot-matching `共2题` pending state so the user
-    // sees the live glowing Dynamic Island & banner immediately on launch.
     final initial = IslandEvent.preset('ask2');
     _snapshot = IslandStateSnapshot(
       activeEvent: initial,
@@ -41,9 +39,9 @@ class BridgeController extends ChangeNotifier {
   bool _manualDisconnect = false;
 
   BridgeConnectionStatus _status = BridgeConnectionStatus.demo;
-  String _wsUrl = 'ws://127.0.0.1:19527/ws';
+  String _wsUrl = 'ws://192.168.31.250:19527/ws';
   String _token = '';
-  String _statusMessage = '本地演示模式（可随时连接电脑 Bridge）';
+  String _statusMessage = '本地演示模式（填入电脑 Bridge 地址即可实时同步）';
   IslandStateSnapshot _snapshot = IslandStateSnapshot.empty;
   bool _isDark = true;
   String _logoStyle = 'fullColor';
@@ -55,23 +53,61 @@ class BridgeController extends ChangeNotifier {
   IslandStateSnapshot get snapshot => _snapshot;
   IslandEvent? get activeEvent => _snapshot.activeEvent;
 
+  Future<Map<String, dynamic>> hydrateSavedSettings() async {
+    final saved = await NativeIslandBridge.loadSettings();
+    final savedUrl = saved['wsUrl']?.toString().trim() ?? '';
+    final savedToken = saved['token']?.toString().trim() ?? '';
+    if (savedUrl.isNotEmpty) _wsUrl = savedUrl;
+    if (savedToken.isNotEmpty) _token = savedToken;
+    notifyListeners();
+
+    if (savedUrl.isNotEmpty && savedToken.isNotEmpty) {
+      unawaited(connect(wsUrl: savedUrl, token: savedToken));
+    }
+    return saved;
+  }
+
   void updateAppearance({required bool isDark, required String logoStyle}) {
     _isDark = isDark;
     _logoStyle = logoStyle;
-    final active = _snapshot.activeEvent;
-    if (active != null) {
-      NativeIslandBridge.showEvent(
-        active,
-        isDark: _isDark,
-        logoStyle: _logoStyle,
-      );
+    NativeIslandBridge.saveSettings({
+      'isDark': isDark,
+      'logoStyle': logoStyle,
+    });
+  }
+
+  /// Splits pasted pairing links like `ws://192.168.31.250:19527/ws?token=abc` automatically.
+  (String url, String token) parsePairingInput(String rawUrl, String rawToken) {
+    final trimmedUrl = rawUrl.trim();
+    var token = rawToken.trim();
+    try {
+      final parsed = Uri.parse(trimmedUrl);
+      final embeddedToken = parsed.queryParameters['token']?.trim() ?? '';
+      if (embeddedToken.isNotEmpty) {
+        token = embeddedToken;
+        final cleanedParams = Map<String, String>.from(parsed.queryParameters)
+          ..remove('token');
+        final cleanUri = Uri(
+          scheme: parsed.scheme,
+          userInfo: parsed.userInfo,
+          host: parsed.host,
+          port: parsed.hasPort ? parsed.port : null,
+          path: parsed.path,
+          queryParameters: cleanedParams.isEmpty ? null : cleanedParams,
+        );
+        return (cleanUri.toString(), token);
+      }
+    } catch (_) {
+      // Handled by connect validation below.
     }
+    return (trimmedUrl, token);
   }
 
   Future<void> connect({required String wsUrl, required String token}) async {
+    final (cleanUrl, cleanToken) = parsePairingInput(wsUrl, token);
     _manualDisconnect = false;
-    _wsUrl = wsUrl.trim();
-    _token = token.trim();
+    _wsUrl = cleanUrl;
+    _token = cleanToken;
     _reconnectTimer?.cancel();
     await _closeSocket();
 
@@ -95,6 +131,15 @@ class BridgeController extends ChangeNotifier {
       return;
     }
 
+    await NativeIslandBridge.saveSettings({
+      'wsUrl': _wsUrl,
+      'token': _token,
+      'isDark': _isDark,
+      'logoStyle': _logoStyle,
+    });
+    // Start native background WS listener on Android so events still arrive off-app.
+    unawaited(NativeIslandBridge.startBackgroundService(wsUrl: _wsUrl, token: _token));
+
     _status = BridgeConnectionStatus.connecting;
     _statusMessage = '正在连接 $_wsUrl …';
     notifyListeners();
@@ -105,7 +150,7 @@ class BridgeController extends ChangeNotifier {
       await channel.ready;
 
       _status = BridgeConnectionStatus.connected;
-      _statusMessage = '已实时连接 Bridge';
+      _statusMessage = '已实时连接 Bridge（后台保活已开启）';
       notifyListeners();
 
       _registerDeviceIfSupported();
@@ -128,9 +173,9 @@ class BridgeController extends ChangeNotifier {
         },
         cancelOnError: false,
       );
-    } catch (err) {
+    } catch (_) {
       _status = BridgeConnectionStatus.error;
-      _statusMessage = '无法连接 Bridge（检查服务是否启动与 Token）';
+      _statusMessage = '无法连接 Bridge（检查同一 Wi-Fi、地址与 Token）';
       notifyListeners();
       _scheduleReconnect();
     }
@@ -140,6 +185,7 @@ class BridgeController extends ChangeNotifier {
     _manualDisconnect = true;
     _reconnectTimer?.cancel();
     await _closeSocket();
+    await NativeIslandBridge.stopBackgroundService();
     _status = BridgeConnectionStatus.demo;
     _statusMessage = '已切换至本地演示模式';
     notifyListeners();
@@ -155,7 +201,6 @@ class BridgeController extends ChangeNotifier {
       return;
     }
 
-    // Local demo state mutation so Chrome preview works even without a running server.
     if (preset == 'dismiss' || preset == 'resolved') {
       _snapshot = IslandStateSnapshot(
         activeEvent: null,
@@ -188,20 +233,19 @@ class BridgeController extends ChangeNotifier {
       history: nextHistory,
       deviceCount: _snapshot.deviceCount,
     );
-    NativeIslandBridge.showEvent(event, isDark: _isDark, logoStyle: _logoStyle);
     notifyListeners();
   }
 
-  void dismissActive() {
-    final active = _snapshot.activeEvent;
-    if (active == null) return;
+  void dismissActive({String? eventId}) {
+    final targetId = eventId ?? _snapshot.activeEvent?.id;
+    if (targetId == null || targetId.isEmpty) return;
 
     if (_status == BridgeConnectionStatus.connected && _channel != null) {
-      _channel!.sink.add(jsonEncode({'type': 'dismiss', 'eventId': active.id}));
+      _channel!.sink.add(jsonEncode({'type': 'dismiss', 'eventId': targetId}));
       return;
     }
 
-    final remaining = _snapshot.pending.where((e) => e.id != active.id).toList();
+    final remaining = _snapshot.pending.where((e) => e.id != targetId).toList();
     final total = remaining.fold<int>(0, (sum, e) => sum + e.questionCount);
     _snapshot = IslandStateSnapshot(
       activeEvent: remaining.isNotEmpty ? remaining.first : null,
@@ -210,14 +254,25 @@ class BridgeController extends ChangeNotifier {
       history: _snapshot.history,
       deviceCount: _snapshot.deviceCount,
     );
-    NativeIslandBridge.dismiss(eventId: active.id);
+    NativeIslandBridge.dismiss(eventId: targetId);
     notifyListeners();
   }
 
-  /// Optional HTTP health probe for quick diagnostics in the pairing panel.
+  IslandEvent? findEventById(String eventId) {
+    if (eventId.isEmpty) return _snapshot.activeEvent;
+    for (final item in _snapshot.pending) {
+      if (item.id == eventId) return item;
+    }
+    for (final item in _snapshot.history) {
+      if (item.id == eventId) return item;
+    }
+    return _snapshot.activeEvent;
+  }
+
   Future<bool> probeHealth(String wsUrl) async {
     try {
-      final parsed = Uri.parse(wsUrl.trim());
+      final (cleanUrl, _) = parsePairingInput(wsUrl, '');
+      final parsed = Uri.parse(cleanUrl);
       final scheme = parsed.scheme == 'wss' ? 'https' : 'http';
       final healthUri = parsed.replace(
         scheme: scheme,
@@ -246,10 +301,10 @@ class BridgeController extends ChangeNotifier {
       if (stateRaw is Map) {
         _snapshot = IslandStateSnapshot.fromJson(Map<String, dynamic>.from(stateRaw));
         final active = _snapshot.activeEvent;
-        if (active != null) {
-          NativeIslandBridge.showEvent(active, isDark: _isDark, logoStyle: _logoStyle);
-        } else {
+        if (active == null) {
           NativeIslandBridge.dismiss();
+        } else if (type == 'event') {
+          NativeIslandBridge.showEvent(active, isDark: _isDark, logoStyle: _logoStyle);
         }
         notifyListeners();
       }
